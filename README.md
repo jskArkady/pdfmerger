@@ -8,7 +8,7 @@
 2. PDF 파일을 선택하거나 화면에 끌어다 놓습니다.
 3. 병합할 순서를 조정합니다.
 4. `PDF 병합` 버튼을 누릅니다.
-5. 저장 위치를 선택하거나, 브라우저 다운로드로 `merged.pdf`를 받습니다.
+5. 저장 위치를 선택하면 병합 후 저장합니다. 저장창을 지원하지 않는 브라우저에서는 다운로드로 `merged.pdf`를 받습니다.
 
 로컬 서버로 실행하려면 프로젝트 루트에서 다음 명령을 사용할 수 있습니다.
 
@@ -63,7 +63,7 @@ GitHub Pages에서는 배포할 브랜치의 루트(`/`)를 게시 대상으로 
 | 병합 결과 | 128 MiB |
 | 분석 또는 병합 작업 기한 | 10초(처리 루프에서 검사) |
 
-한계를 초과하면 결과 파일을 저장하지 않습니다. 메모리 사용량은 입력 크기보다 클 수 있고, 분석과 병합은 동기 처리이므로 큰 파일에서 UI가 잠시 응답하지 않을 수 있습니다. 위 수치는 모든 크기의 PDF 처리를 보장하는 값이 아니며 구조가 복잡하면 더 일찍 중단될 수 있습니다.
+한계를 초과하면 결과 파일을 저장하지 않습니다. 메모리 사용량은 입력 크기보다 클 수 있습니다. HTTP(S)에서는 Web Worker가 분석과 병합을 수행합니다. 파일을 직접 열거나 Worker를 지원하지 않는 브라우저에서는 메인 스레드에서 처리하므로 큰 파일을 병합할 때 화면이 잠시 멈출 수 있습니다. 위 수치는 모든 크기의 PDF 처리를 보장하는 값이 아니며 구조가 복잡하면 더 일찍 중단될 수 있습니다.
 
 ## 파일 구조
 
@@ -74,6 +74,7 @@ GitHub Pages에서는 배포할 브랜치의 루트(`/`)를 게시 대상으로 
 ├── .nojekyll
 ├── src/
 │   ├── app.js             # 파일 목록, 화면 갱신, 저장 처리
+│   ├── pdf-worker.js      # 백그라운드 분석 및 병합
 │   └── pdf-merger.js      # PDF 분석, 압축 해제, 병합 및 출력
 └── tests/
     ├── pdf-fixtures.js    # Node.js와 브라우저에서 공유하는 테스트 PDF 생성기
@@ -96,6 +97,7 @@ node tests/test-security.cjs
 ```sh
 node --check src/pdf-merger.js
 node --check src/app.js
+node --check src/pdf-worker.js
 node --check tests/pdf-fixtures.js
 node --check tests/test-pdf-merger.cjs
 node --check tests/test-security.cjs

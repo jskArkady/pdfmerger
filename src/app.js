@@ -23,6 +23,32 @@
   let activeReads = 0;
   const MAX_CONCURRENT_READS = 2;
 
+  const useWorker = typeof Worker === "function" && location.protocol !== "file:";
+  const pdfMessages = {
+    ENCRYPTED: "비밀번호로 보호된 PDF입니다. 보호를 해제한 사본을 추가하세요.",
+    UNSUPPORTED_FORM: "양식이 포함된 PDF입니다. 해당 파일을 목록에서 제거하거나 일반 PDF로 내보낸 사본을 추가하세요.",
+    UNSUPPORTED_FEATURE: "지원하지 않는 기능이 포함된 PDF입니다. 해당 파일을 목록에서 제거한 뒤 다시 시도하세요.",
+    INVALID_PDF: "PDF 구조를 읽을 수 없습니다. 원본 프로그램에서 PDF로 다시 저장한 뒤 추가하세요.",
+    LIMIT_EXCEEDED: "PDF 처리 한도를 초과했습니다. 문서를 나누거나 한 번에 병합하는 파일 수를 줄이세요."
+  };
+
+  function pdfErrorMessage(error) {
+    return pdfMessages[error?.code] || "PDF를 처리할 수 없습니다. 파일을 확인한 뒤 다시 시도하세요.";
+  }
+
+  async function runWorker(message, transfer = []) {
+    const worker = new Worker("src/pdf-worker.js");
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onmessage = ({ data }) => data.error ? reject(data.error) : resolve(data);
+        worker.onerror = worker.onmessageerror = () => reject(new Error("PDF worker failed"));
+        worker.postMessage(message, transfer);
+      });
+    } finally {
+      worker.terminate();
+    }
+  }
+
   function formatBytes(bytes) {
     if (bytes < 1024) {
       return `${bytes} B`;
@@ -108,6 +134,9 @@
   }
 
   function render() {
+    const button = document.activeElement;
+    const oldRow = fileList.contains(button) && button.closest(".file-row");
+    const oldIndex = oldRow ? Array.from(fileList.children).indexOf(oldRow) : -1;
     fileList.replaceChildren();
     emptyState.hidden = files.length > 0;
     fileList.hidden = files.length === 0;
@@ -176,6 +205,15 @@
     sortSelect.disabled = isMerging || files.length < 2;
     mergeButton.disabled = !canMerge();
     updateSummary();
+
+    if (oldRow && !isMerging) {
+      const sameRow = Array.from(fileList.children).find(row => row.dataset.id === oldRow.dataset.id);
+      const row = sameRow || fileList.children[Math.min(oldIndex, files.length - 1)];
+      const action = ["move-up", "move-down", "remove"].find(name => button.classList.contains(name));
+      const sameButton = sameRow && action && sameRow.querySelector(`.${action}:enabled`);
+      const next = sameButton || row?.querySelector(sameRow ? "button:enabled" : ".remove");
+      (next || fileInput).focus();
+    }
   }
 
   function moveItem(fromIndex, toIndex) {
@@ -207,7 +245,7 @@
     revokeDownload();
     files = files.filter((item) => {
       if (item.id !== id) return true;
-      item.arrayBuffer = null;
+      item.snapshot = null;
       return false;
     });
     pendingReads = pendingReads.filter((item) => item.id !== id);
@@ -247,7 +285,7 @@
       id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
       file,
       addedOrder: addedOrder++,
-      arrayBuffer: null,
+      snapshot: null,
       pageCount: 0,
       status: "loading",
       error: ""
@@ -277,18 +315,18 @@
       const arrayBuffer = await item.file.arrayBuffer();
       // Removed files must not reappear or publish a stale result.
       if (!files.includes(item)) return;
-      const info = PdfMerger.analyzePdfDocument(
-        new Uint8Array(arrayBuffer),
-        item.file.name
-      );
-      item.arrayBuffer = arrayBuffer;
+      const info = useWorker
+        ? await runWorker({ operation: "analyze", name: item.file.name, buffer: arrayBuffer }, [arrayBuffer])
+        : PdfMerger.analyzePdfDocument(new Uint8Array(arrayBuffer), item.file.name);
+      if (!files.includes(item)) return;
+      item.snapshot = useWorker ? info.snapshot : arrayBuffer;
       item.pageCount = info.pageCount;
       item.status = "ready";
     } catch (error) {
-      item.arrayBuffer = null;
+      item.snapshot = null;
       if (!files.includes(item)) return;
       item.status = "error";
-      item.error = error.message || "이 PDF는 병합할 수 없습니다.";
+      item.error = pdfErrorMessage(error);
     } finally {
       if (files.includes(item)) updateReadStatus();
     }
@@ -319,40 +357,34 @@
       return;
     }
 
+    let saving = false;
     try {
       isMerging = true;
       render();
-      setStatus("PDF를 병합하는 중입니다.");
       revokeDownload();
-
-      const result = PdfMerger.mergePdfDocuments(
-        files.map((item) => ({
-          name: item.file.name,
-          data: new Uint8Array(item.arrayBuffer)
-        }))
-      );
-      const blob = new Blob([result.bytes], { type: "application/pdf" });
-
+      let handle;
       if (window.showSaveFilePicker) {
-        try {
-          const handle = await window.showSaveFilePicker({
-            suggestedName: "merged.pdf",
-            types: [{
-              description: "PDF Document",
-              accept: { "application/pdf": [".pdf"] }
-            }]
-          });
-          const writable = await handle.createWritable();
-          await writable.write(blob);
-          await writable.close();
-          setStatus(`${result.documents.length}개 파일, ${result.pageCount}페이지 병합 및 저장이 완료되었습니다.`);
-        } catch (err) {
-          if (err.name !== "AbortError") {
-            throw err;
-          } else {
-            setStatus("저장이 취소되었습니다.");
-          }
-        }
+        saving = true;
+        setStatus("저장 위치를 선택하세요.");
+        handle = await window.showSaveFilePicker({
+          suggestedName: "merged.pdf",
+          types: [{ description: "PDF Document", accept: { "application/pdf": [".pdf"] } }]
+        });
+      }
+
+      saving = false;
+      setStatus("PDF를 병합하는 중입니다.");
+      const result = useWorker
+        ? await runWorker({ operation: "merge", files: files.map(item => ({ name: item.file.name, snapshot: item.snapshot })) })
+        : PdfMerger.mergePdfDocuments(files.map(item => ({ name: item.file.name, data: new Uint8Array(item.snapshot) })));
+      const blob = result.blob || new Blob([result.bytes], { type: "application/pdf" });
+
+      saving = true;
+      if (handle) {
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        setStatus(`${files.length}개 파일, ${result.pageCount}페이지 병합 및 저장이 완료되었습니다.`);
       } else {
         downloadUrl = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -361,10 +393,17 @@
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        setStatus(`${result.documents.length}개 파일, ${result.pageCount}페이지 병합이 완료되었습니다. 다운로드가 시작되었습니다.`);
+        setStatus(`${files.length}개 파일, ${result.pageCount}페이지 병합이 완료되었습니다. 다운로드가 시작되었습니다.`);
       }
     } catch (error) {
-      setStatus(error.message || "PDF 병합 중 오류가 발생했습니다.", "error");
+      if (saving && error?.name === "AbortError") {
+        setStatus("저장이 취소되었습니다.");
+      } else if (saving) {
+        setStatus("저장할 수 없습니다. 저장 위치와 권한을 확인한 뒤 다시 시도하세요.", "error");
+      } else {
+        const name = error?.fileName ? error.fileName + " — " : "";
+        setStatus(name + pdfErrorMessage(error), "error");
+      }
     } finally {
       isMerging = false;
       render();
@@ -380,7 +419,7 @@
   clearButton.addEventListener("click", () => {
     if (isMerging) return;
     revokeDownload();
-    files.forEach((item) => { item.arrayBuffer = null; });
+    files.forEach((item) => { item.snapshot = null; });
     files = [];
     pendingReads = [];
     sortSelect.value = "manual";

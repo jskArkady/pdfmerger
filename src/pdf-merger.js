@@ -8,9 +8,10 @@
   "use strict";
 
   class PdfMergeError extends Error {
-    constructor(message, fileName) {
+    constructor(message, fileName, code = "INVALID_PDF") {
       super(fileName ? `${fileName}: ${message}` : message);
       this.name = "PdfMergeError";
+      this.code = code;
       this.fileName = fileName || "";
     }
   }
@@ -121,13 +122,13 @@
       check(amount = 1) {
         steps += amount;
         if (steps > LIMITS.steps || Date.now() > deadline) {
-          throw new PdfMergeError("PDF processing limit exceeded.");
+          throw new PdfMergeError("PDF processing limit exceeded.", undefined, "LIMIT_EXCEEDED");
         }
       },
       decoded(size) {
         decoded += size;
         if (size > LIMITS.decodedBytes || decoded > LIMITS.totalDecodedBytes) {
-          throw new PdfMergeError("PDF decompression limit exceeded.");
+          throw new PdfMergeError("PDF decompression limit exceeded.", undefined, "LIMIT_EXCEEDED");
         }
         this.check();
       }
@@ -137,7 +138,7 @@
   // Values retain byte spans so references can be changed without touching strings.
   function readValue(text, start, budget, depth = 0) {
     budget.check();
-    if (depth > LIMITS.depth) throw new PdfMergeError("PDF nesting limit exceeded.");
+    if (depth > LIMITS.depth) throw new PdfMergeError("PDF nesting limit exceeded.", undefined, "LIMIT_EXCEEDED");
     let cursor = skipPdfSpace(text, start);
     start = cursor;
     const finish = (type, value, end) => ({ type, value, start, end });
@@ -218,9 +219,10 @@
   function entry(value, name) { return value && value.type === "dict" ? value.value.get(name) : undefined; }
   function nameOf(value) { return value && value.type === "name" ? value.value : ""; }
   function integer(value, label, max = Number.MAX_SAFE_INTEGER) {
-    if (!value || value.type !== "number" || !Number.isSafeInteger(value.value) || value.value < 0 || value.value > max) {
+    if (!value || value.type !== "number" || !Number.isSafeInteger(value.value) || value.value < 0) {
       throw new PdfMergeError("Invalid " + label + ".");
     }
+    if (value.value > max) throw new PdfMergeError("Invalid " + label + ".", undefined, "LIMIT_EXCEEDED");
     return value.value;
   }
   function numbers(value, label) {
@@ -242,9 +244,9 @@
       if (value.type !== "dict") throw new PdfMergeError("PDF stream requires a dictionary.");
       let length = entry(value, "Length");
       if (length && length.type === "ref") {
-        if (!resolve) throw new PdfMergeError("Indirect xref stream Length is unsupported.");
+        if (!resolve) throw new PdfMergeError("Indirect xref stream Length is unsupported.", undefined, "UNSUPPORTED_FEATURE");
         try { length = resolve(length.value).value; }
-        catch (error) { throw new PdfMergeError("Cannot resolve indirect stream length: " + error.message); }
+        catch (error) { throw new PdfMergeError("Cannot resolve indirect stream length: " + error.message, undefined, error.code); }
       }
       length = integer(length, "PDF stream /Length", LIMITS.fileBytes);
       const start = streamDataStart(text, cursor + 6);
@@ -267,18 +269,18 @@
     if (object.stream === null) throw new PdfMergeError("Expected a PDF stream.");
     let filter = entry(object.value, "Filter");
     if (filter && filter.type === "array") {
-      if (filter.value.length > 1) throw new PdfMergeError("Unsupported stream filter pipeline.");
+      if (filter.value.length > 1) throw new PdfMergeError("Unsupported stream filter pipeline.", undefined, "UNSUPPORTED_FEATURE");
       filter = filter.value[0];
     }
     let bytes = binaryStringToBytes(object.stream);
     if (filter && !(filter.type === "raw" && filter.value === "null")) {
-      if (nameOf(filter) !== "FlateDecode") throw new PdfMergeError("Unsupported stream filter.");
+      if (nameOf(filter) !== "FlateDecode") throw new PdfMergeError("Unsupported stream filter.", undefined, "UNSUPPORTED_FEATURE");
       bytes = decompressFlateDecode(bytes, budget);
     } else budget.decoded(bytes.length);
     let parms = entry(object.value, "DecodeParms");
     if (parms && parms.type === "array" && parms.value.length === 1) parms = parms.value[0];
     if (!parms || (parms.type === "raw" && parms.value === "null")) return bytes;
-    if (parms.type !== "dict") throw new PdfMergeError("Unsupported stream DecodeParms.");
+    if (parms.type !== "dict") throw new PdfMergeError("Unsupported stream DecodeParms.", undefined, "UNSUPPORTED_FEATURE");
     const predictor = entry(parms, "Predictor") ? integer(entry(parms, "Predictor"), "Predictor") : 1;
     if (predictor === 1) return bytes;
     const colors = entry(parms, "Colors") ? integer(entry(parms, "Colors"), "Colors", 32) : 1;
@@ -286,7 +288,7 @@
     const columns = entry(parms, "Columns") ? integer(entry(parms, "Columns"), "Columns", LIMITS.decodedBytes) : 1;
     const width = colors * columns;
     if (bits !== 8 || !width || width > LIMITS.decodedBytes || (predictor !== 2 && (predictor < 10 || predictor > 15))) {
-      throw new PdfMergeError("Unsupported stream predictor.");
+      throw new PdfMergeError("Unsupported stream predictor.", undefined, "UNSUPPORTED_FEATURE");
     }
     const stride = width + (predictor === 2 ? 0 : 1);
     if (bytes.length % stride) throw new PdfMergeError("Invalid predictor row length.");
@@ -324,14 +326,16 @@
     const visited = new Set();
     let total = 0;
     function add(map, number, value) {
-      if (!Number.isSafeInteger(number) || number < 0 || map.has(number) || ++total > LIMITS.objects * 4) throw new PdfMergeError("Invalid or excessive cross-reference entries.");
+      if (!Number.isSafeInteger(number) || number < 0 || map.has(number)) throw new PdfMergeError("Invalid or excessive cross-reference entries.");
+      if (++total > LIMITS.objects * 4) throw new PdfMergeError("Invalid or excessive cross-reference entries.", undefined, "LIMIT_EXCEEDED");
       map.set(number, value);
     }
     function section(offset, streamOnly = false) {
       budget.check();
-      if (!Number.isSafeInteger(offset) || offset < 1 || offset >= text.length || visited.has(offset) || visited.size >= LIMITS.revisions) {
+      if (!Number.isSafeInteger(offset) || offset < 1 || offset >= text.length || visited.has(offset)) {
         throw new PdfMergeError("Invalid or circular cross-reference chain.");
       }
+      if (visited.size >= LIMITS.revisions) throw new PdfMergeError("Invalid or circular cross-reference chain.", undefined, "LIMIT_EXCEEDED");
       visited.add(offset);
       const map = new Map();
       let dict;
@@ -341,7 +345,7 @@
           const head = text.slice(cursor).match(/^(\d+)[ \t]+(\d+)[\r\n ]+/);
           if (!head) throw new PdfMergeError("Invalid cross-reference subsection.");
           const first = Number(head[1]), count = Number(head[2]);
-          if (!Number.isSafeInteger(first) || !Number.isSafeInteger(count) || count > LIMITS.objects) throw new PdfMergeError("Cross-reference entry limit exceeded.");
+          if (!Number.isSafeInteger(first) || !Number.isSafeInteger(count) || count > LIMITS.objects) throw new PdfMergeError("Cross-reference entry limit exceeded.", undefined, "LIMIT_EXCEEDED");
           cursor += head[0].length;
           for (let i = 0; i < count; i++) {
             budget.check();
@@ -386,7 +390,7 @@
             budget.check();
             const type = widths[0] ? field(widths[0]) : 1;
             const second = field(widths[1]), third = field(widths[2]);
-            if (type > 2) throw new PdfMergeError("Unsupported xref entry type.");
+            if (type > 2) throw new PdfMergeError("Unsupported xref entry type.", undefined, "UNSUPPORTED_FEATURE");
             add(map, ranges[i] + n, type === 2 ? { type, container: second, index: third, generation: 0 } : { type, offset: second, generation: third });
           }
         }
@@ -410,11 +414,11 @@
       const previous = entry(current.dict, "Prev");
       offset = previous ? integer(previous, "Prev") : null;
     }
-    if (entries.size > LIMITS.objects) throw new PdfMergeError("PDF object limit exceeded.");
+    if (entries.size > LIMITS.objects) throw new PdfMergeError("PDF object limit exceeded.", undefined, "LIMIT_EXCEEDED");
     const root = trailer.get("Root");
     if (!root || root.type !== "ref") throw new PdfMergeError("The PDF trailer has no valid Root.");
     const encrypt = trailer.get("Encrypt");
-    if (encrypt && !(encrypt.type === "raw" && encrypt.value === "null")) throw new PdfMergeError("Encrypted or password-protected PDFs are not supported.");
+    if (encrypt && !(encrypt.type === "raw" && encrypt.value === "null")) throw new PdfMergeError("Encrypted or password-protected PDFs are not supported.", undefined, "ENCRYPTED");
     return { entries, root: root.value };
   }
 
@@ -427,25 +431,25 @@
     const type = nameOf(resolveValue(entry(value, "Type")));
     const subtype = nameOf(resolveValue(entry(value, "Subtype")));
     if (["Action", "Filespec", "EmbeddedFile", "Sig", "OCG", "OCMD"].includes(type) || ["Widget", "Link", "FileAttachment", "Screen", "Movie", "Sound", "RichMedia", "3D", "PS"].includes(subtype) || ACTION_TYPES.has(nameOf(resolveValue(entry(value, "S")))) || nameOf(resolveValue(entry(value, "FT"))) === "Sig") {
-      throw new PdfMergeError("Unsupported interactive, external, attachment, signature, or layer feature.");
+      throw new PdfMergeError("Unsupported interactive, external, attachment, signature, or layer feature.", undefined, "UNSUPPORTED_FEATURE");
     }
-    if ((["Page", "Pages", "Catalog", "Annot", "Outline"].includes(type) || subtype) && entry(value, "A")) throw new PdfMergeError("PDF actions are unsupported.");
-    if ((type === "XObject" || subtype === "Form") && entry(value, "Ref")) throw new PdfMergeError("External reference XObjects are unsupported.");
-    if (entry(value, "ByteRange") && entry(value, "Contents")) throw new PdfMergeError("PDF signatures are unsupported.");
+    if ((["Page", "Pages", "Catalog", "Annot", "Outline"].includes(type) || subtype) && entry(value, "A")) throw new PdfMergeError("PDF actions are unsupported.", undefined, "UNSUPPORTED_FEATURE");
+    if ((type === "XObject" || subtype === "Form") && entry(value, "Ref")) throw new PdfMergeError("External reference XObjects are unsupported.", undefined, "UNSUPPORTED_FEATURE");
+    if (entry(value, "ByteRange") && entry(value, "Contents")) throw new PdfMergeError("PDF signatures are unsupported.", undefined, "UNSUPPORTED_FEATURE");
     if (type === "Catalog") {
-      if (entry(value, "OutputIntents") || entry(value, "Perms")) throw new PdfMergeError("Unsupported document output intent or signature permissions.");
+      if (entry(value, "OutputIntents") || entry(value, "Perms")) throw new PdfMergeError("Unsupported document output intent or signature permissions.", undefined, "UNSUPPORTED_FEATURE");
       const rendering = resolveValue(entry(value, "NeedsRendering"));
-      if (rendering && !(rendering.type === "raw" && ["false", "null"].includes(rendering.value))) throw new PdfMergeError("Documents requiring rendering are unsupported.");
+      if (rendering && !(rendering.type === "raw" && ["false", "null"].includes(rendering.value))) throw new PdfMergeError("Documents requiring rendering are unsupported.", undefined, "UNSUPPORTED_FEATURE");
     }
     value.omitMetadata = Boolean(type) || ["Form", "Image"].includes(subtype);
     for (const [key, item] of value.value) {
-      if (FORBIDDEN_KEYS.has(key)) throw new PdfMergeError("Unsupported PDF security feature: /" + key + ".");
+      if (FORBIDDEN_KEYS.has(key)) throw new PdfMergeError("Unsupported PDF security feature: /" + key + ".", undefined, key === "AcroForm" || key === "XFA" ? "UNSUPPORTED_FORM" : "UNSUPPORTED_FEATURE");
       checkSafety(item, budget, resolveValue);
     }
   }
 
   function readDocumentStructure(input, fileName, budget = makeBudget()) {
-    if (input.length > LIMITS.fileBytes || input.byteLength > LIMITS.fileBytes) throw new PdfMergeError("PDF file size limit exceeded.", fileName);
+    if (input.length > LIMITS.fileBytes || input.byteLength > LIMITS.fileBytes) throw new PdfMergeError("PDF file size limit exceeded.", fileName, "LIMIT_EXCEEDED");
     const text = typeof input === "string" ? input : bytesToBinaryString(input);
     if (!/^%PDF-1\.[0-7](?:\r|\n)/.test(text) && !/^%PDF-2\.0(?:\r|\n)/.test(text)) throw new PdfMergeError("Only PDF files can be merged.", fileName);
     const index = readIndex(text, budget);
@@ -455,7 +459,8 @@
     function load(key) {
       budget.check();
       if (objectMap.has(key)) return objectMap.get(key);
-      if (resolving.has(key) || resolving.size >= LIMITS.depth) throw new PdfMergeError("Circular or excessive PDF object resolution.");
+      if (resolving.has(key)) throw new PdfMergeError("Circular or excessive PDF object resolution.");
+      if (resolving.size >= LIMITS.depth) throw new PdfMergeError("Circular or excessive PDF object resolution.", undefined, "LIMIT_EXCEEDED");
       const [id, generation] = key.split(" ").map(Number);
       const location = index.entries.get(id);
       if (!location || !location.type || location.generation !== generation) throw new PdfMergeError("Reference points to a missing, free or stale object: " + key + ".");
@@ -498,7 +503,7 @@
         if (skipPdfSpace(packed.decoded, value.end) !== end || value.type === "ref") throw new PdfMergeError("Invalid compressed PDF object boundary.");
         object = { number: id, generation, key, value, stream: null, sourceOffset: container.sourceOffset };
       }
-      if (object.stream !== null && entry(object.value, "F")) throw new PdfMergeError("External PDF stream files are unsupported.");
+      if (object.stream !== null && entry(object.value, "F")) throw new PdfMergeError("External PDF stream files are unsupported.", undefined, "UNSUPPORTED_FEATURE");
       object.body = serializeObject(object);
       objectMap.set(key, object);
       resolving.delete(key);
@@ -510,7 +515,8 @@
       const seen = new Set();
       while (value && value.type === "ref") {
         budget.check();
-        if (seen.has(value.value) || seen.size >= LIMITS.depth) throw new PdfMergeError("Circular security feature reference.");
+        if (seen.has(value.value)) throw new PdfMergeError("Circular security feature reference.");
+        if (seen.size >= LIMITS.depth) throw new PdfMergeError("Circular security feature reference.", undefined, "LIMIT_EXCEEDED");
         seen.add(value.value);
         const object = objectMap.get(value.value);
         if (!object) throw new PdfMergeError("Missing security feature reference.");
@@ -582,7 +588,8 @@
       const visited = new Set();
       function count(key, parent, depth) {
         budget.check();
-        if (depth > LIMITS.depth || visited.has(key)) throw new PdfMergeError("Circular, duplicate or excessive page tree reference.");
+        if (depth > LIMITS.depth) throw new PdfMergeError("Circular, duplicate or excessive page tree reference.", undefined, "LIMIT_EXCEEDED");
+        if (visited.has(key)) throw new PdfMergeError("Circular, duplicate or excessive page tree reference.");
         visited.add(key);
         const object = structure.objectMap.get(key);
         if (!object) throw new PdfMergeError("Missing page tree object.");
@@ -605,7 +612,7 @@
       if (!pageCount) throw new PdfMergeError("PDF contains no pages.");
       return { ...structure, name: fileName || "document.pdf", pagesKey: pages.value, pageCount };
     } catch (error) {
-      if (error instanceof PdfMergeError && fileName && !error.fileName) throw new PdfMergeError(error.message, fileName);
+      if (error instanceof PdfMergeError && fileName && !error.fileName) throw new PdfMergeError(error.message, fileName, error.code);
       throw error;
     }
   }
@@ -615,13 +622,13 @@
   }
 
   function mergePdfDocuments(files) {
-    if (!Array.isArray(files) || !files.length || files.length > LIMITS.files) throw new PdfMergeError("Select between 1 and " + LIMITS.files + " PDF files.");
+    if (!Array.isArray(files) || !files.length || files.length > LIMITS.files) throw new PdfMergeError("Select between 1 and " + LIMITS.files + " PDF files.", undefined, "LIMIT_EXCEEDED");
     const budget = makeBudget();
     let inputBytes = 0;
     const documents = files.map((file, index) => {
       const data = file.data || file.bytes || file;
       inputBytes += typeof data === "string" ? data.length : data.byteLength;
-      if (!Number.isFinite(inputBytes) || inputBytes > LIMITS.totalBytes) throw new PdfMergeError("Total PDF input size limit exceeded.");
+      if (!Number.isFinite(inputBytes) || inputBytes > LIMITS.totalBytes) throw new PdfMergeError("Total PDF input size limit exceeded.", undefined, "LIMIT_EXCEEDED");
       return parseDocument(data, file.name || `document-${index + 1}.pdf`, budget);
     });
     const output = [];
@@ -636,10 +643,10 @@
         const object = document.objectMap.get(key);
         if (!object) throw new PdfMergeError("Missing referenced PDF object: " + key + ".", document.name);
         const type = nameOf(entry(object.value, "Type"));
-        if (["Catalog", "XRef", "ObjStm"].includes(type)) throw new PdfMergeError("Page references unsupported document structure.", document.name);
+        if (["Catalog", "XRef", "ObjStm"].includes(type)) throw new PdfMergeError("Page references unsupported document structure.", document.name, "UNSUPPORTED_FEATURE");
         selected.add(key);
         visitReferences(object.value, ref => { if (!selected.has(ref)) queue.push(ref); }, true, budget);
-        if (queue.length > LIMITS.steps) throw new PdfMergeError("PDF reference limit exceeded.");
+        if (queue.length > LIMITS.steps) throw new PdfMergeError("PDF reference limit exceeded.", undefined, "LIMIT_EXCEEDED");
       }
       document.idMap = new Map();
       // Stable source numbering keeps output order independent of graph traversal.
@@ -712,7 +719,7 @@
     let pos = 0, bitBuf = 0, bitCnt = 0, size = 0;
     let output = new Uint8Array(4096);
     function reserve(length) {
-      if (!Number.isSafeInteger(length) || length > LIMITS.decodedBytes) throw new PdfMergeError("PDF decompression limit exceeded.");
+      if (!Number.isSafeInteger(length) || length > LIMITS.decodedBytes) throw new PdfMergeError("PDF decompression limit exceeded.", undefined, "LIMIT_EXCEEDED");
       if (length > output.length) {
         const next = new Uint8Array(Math.min(LIMITS.decodedBytes, Math.max(length, output.length * 2)));
         next.set(output); output = next;
@@ -820,7 +827,7 @@
 
     for (const object of objects) {
       budget.check();
-      if (output.length + object.body.length + 64 > LIMITS.outputBytes) throw new PdfMergeError("PDF output size limit exceeded.");
+      if (output.length + object.body.length + 64 > LIMITS.outputBytes) throw new PdfMergeError("PDF output size limit exceeded.", undefined, "LIMIT_EXCEEDED");
       offsets[object.id] = output.length;
       output += `${object.id} 0 obj\n${object.body}\nendobj\n`;
     }
@@ -837,7 +844,7 @@
     output += `startxref\n${xrefStart}\n%%EOF\n`;
 
     budget.check();
-    if (output.length > LIMITS.outputBytes) throw new PdfMergeError("PDF output size limit exceeded.");
+    if (output.length > LIMITS.outputBytes) throw new PdfMergeError("PDF output size limit exceeded.", undefined, "LIMIT_EXCEEDED");
     return binaryStringToBytes(output);
   }
 

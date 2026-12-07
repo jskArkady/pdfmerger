@@ -13,6 +13,13 @@
       const report = { passed: 0, failed: 0, errors: [] };
       let caseNumber = 0;
       const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+      async function waitFor(predicate) {
+        const deadline = performance.now() + 5000;
+        while (!predicate()) {
+          if (performance.now() > deadline) throw new Error("Timed out waiting for UI update");
+          await tick();
+        }
+      }
       function assert(condition, message) {
         if (!condition) throw new Error(message);
       }
@@ -60,7 +67,7 @@
           results.textContent += "\nPASS " + name;
         } catch (error) {
           report.failed++;
-          report.errors.push(name + ": " + error.message);
+          report.errors.push(name + ": " + (error.stack || error.message));
           results.textContent += "\nFAIL " + name + ": " + error.message;
         }
       }
@@ -73,10 +80,56 @@
         app.select(["a.pdf", "b.pdf"]);
         app.sort("nameDesc");
         pending.forEach((file) => file.resolve());
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         assert(app.names() === "b.pdf,a.pdf", "old sort overwrote the current sort");
         assert(!app.get("mergeButton").disabled, "ready files cannot merge");
         assert(app.get("pageCount").textContent === "2", "page count differs");
+      });
+
+      await test("focus survives moves, read completion and deletion", async (app) => {
+        const pending = app.holdReads();
+        app.select(["a.pdf", "b.pdf", "c.pdf"]);
+        const active = () => app.d.activeElement;
+        const activeName = () => active().closest(".file-row").querySelector(".file-name").textContent;
+        app.d.querySelectorAll(".move-up")[2].focus();
+        active().click();
+        assert(activeName() === "c.pdf" && active().matches(".move-up"), "lost move focus");
+        active().click();
+        assert(activeName() === "c.pdf" && active().matches(".move-down"), "missing boundary fallback");
+        pending[0].resolve();
+        await waitFor(() => app.get("pageCount").textContent === "1");
+        assert(activeName() === "c.pdf", "read stole focus");
+        app.get("sortSelect").focus();
+        pending[1].resolve();
+        await waitFor(() => app.get("pageCount").textContent === "2");
+        assert(active() === app.get("sortSelect"), "stole toolbar focus");
+        app.d.querySelectorAll(".remove")[1].focus();
+        active().click();
+        assert(activeName() === "b.pdf" && active().matches(".remove"), "missing next row focus");
+        active().click();
+        assert(activeName() === "c.pdf" && active().matches(".remove"), "missing previous row focus");
+        active().click();
+        assert(active() === app.get("fileInput"), "missing empty list focus");
+      });
+
+      await test("localized read and merge errors allow recovery", async (app) => {
+        const objects = [
+          "<< /Type /Catalog /Pages 2 0 R >>",
+          "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+          "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Custom 1 0 R >>"
+        ];
+        const input = (data, name) => new app.w.File([data], name, { type: "application/pdf" });
+        app.selectFiles([input(PdfFixtures.buildPdf(objects, "/Encrypt 1 0 R"), "locked.pdf"),
+          input(PdfFixtures.buildPdf(objects), "reference.pdf")]);
+        await waitFor(() => app.d.querySelector(".file-error") && app.get("pageCount").textContent === "1");
+        assert(app.d.querySelector(".file-error").textContent.includes("보호를 해제"), "missing password guidance: " + app.d.querySelector(".file-error").textContent);
+        app.d.querySelector(".remove").click();
+        assert(!app.get("mergeButton").disabled, "removal did not unlock merge");
+        app.w.showSaveFilePicker = undefined;
+        app.get("mergeButton").click();
+        await waitFor(() => !app.get("mergeButton").disabled);
+        assert(app.get("status").textContent.includes("reference.pdf") &&
+          app.get("status").textContent.includes("지원하지 않는 기능"), "missing localized merge error");
       });
 
       await test("manual order survives pending reads", async (app) => {
@@ -86,7 +139,7 @@
         app.d.querySelectorAll(".move-up")[1].click();
         pending[1].resolve();
         pending[0].resolve();
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         assert(app.names() === "b.pdf,a.pdf", "manual order was overwritten");
         assert(app.get("sortSelect").value === "manual", "manual mode was lost");
       });
@@ -96,7 +149,7 @@
         app.select(["removed.pdf", "kept.pdf"]);
         app.d.querySelector(".remove").click();
         pending[1].resolve();
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         assert(!app.get("mergeButton").disabled, "removed pending read still blocks merging");
         const status = app.get("status").textContent;
         pending[0].reject();
@@ -111,10 +164,10 @@
         app.get("clearButton").click();
         app.select(["new.pdf"]);
         pending[1].resolve();
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         const status = app.get("status").textContent;
         pending[0].resolve();
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         assert(app.names() === "new.pdf", "old selection was restored");
         assert(app.get("status").textContent === status, "old read changed current status");
       });
@@ -124,13 +177,14 @@
         app.select(["slow.pdf"]);
         app.select(["fast.pdf"]);
         pending[1].resolve();
-        await tick();
+        await waitFor(() => app.get("pageCount").textContent === "1");
         assert(app.get("mergeButton").disabled, "pending file allowed a merge");
         assert(app.get("status").textContent.includes("확인하는 중"), "queue reported ready too early");
         pending[0].reject();
         await tick();
         assert(app.get("mergeButton").disabled, "invalid file allowed a merge");
         assert(app.get("status").classList.contains("is-error"), "read error is missing");
+        assert(app.d.querySelector(".file-error").textContent.includes("다시 시도"), "missing fallback guidance");
         app.d.querySelector(".remove").click();
         assert(!app.get("mergeButton").disabled, "removing invalid file did not unblock merging");
       });
@@ -139,7 +193,7 @@
         const pending = app.holdReads();
         app.select(["a.pdf", "b.pdf"]);
         pending.forEach((file) => file.resolve());
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         let cancel;
         app.w.showSaveFilePicker = () => new Promise((resolve, reject) => { cancel = reject; });
         app.get("mergeButton").click();
@@ -160,13 +214,14 @@
         const pending = app.holdReads();
         app.select(["first.pdf", "second.pdf"]);
         pending.forEach((file) => file.resolve());
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         app.w.showSaveFilePicker = undefined;
         let savedBlob;
         let downloadName;
         app.w.URL.createObjectURL = (blob) => { savedBlob = blob; return "blob:test"; };
         app.w.HTMLAnchorElement.prototype.click = function () { downloadName = this.download; };
         app.get("mergeButton").click();
+        await waitFor(() => !app.get("mergeButton").disabled);
         assert(downloadName === "merged.pdf", "download was not started");
         const bytes = new Uint8Array(await savedBlob.arrayBuffer());
         const text = new TextDecoder("latin1").decode(bytes);
@@ -218,17 +273,17 @@
         app.select(["d.pdf", "e.pdf"]);
         assert(pending.length === 2, "overlapping selection exceeded two reads");
         pending[0].resolve();
-        await tick();
+        await waitFor(() => pending.length === 3);
         assert(pending.length === 3 && pending[2].name === "c.pdf", "read slot did not advance in order");
         pending[1].reject();
         await tick();
         assert(pending.length === 4 && pending[3].name === "d.pdf", "failed read did not release its slot");
         pending[2].resolve();
         pending[3].resolve();
-        await tick();
+        await waitFor(() => app.get("pageCount").textContent === "3");
         assert(pending.length === 5 && pending[4].name === "e.pdf", "remaining read was skipped");
         pending[4].resolve();
-        await tick();
+        await waitFor(() => app.get("pageCount").textContent === "4");
         assert(app.get("mergeButton").disabled, "failed read allowed a merge");
         app.d.querySelectorAll(".remove")[1].click();
         assert(!app.get("mergeButton").disabled, "completed queue did not become ready");
@@ -248,10 +303,31 @@
         assert(pending[2].name === "new-a.pdf" && pending[3].name === "new-b.pdf", "removed waiting file was read");
         pending[2].resolve();
         pending[3].resolve();
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         assert(pending.length === 4, "deleted queue item was read later");
         assert(app.names() === "new-a.pdf,new-b.pdf", "cleared file reappeared");
         assert(!app.get("mergeButton").disabled, "stale read affected the new queue");
+      });
+
+      await test("cleared analysis cannot replace the current selection", async (app) => {
+        const original = app.w.Worker.prototype.postMessage;
+        let release;
+        let finished = false;
+        app.w.Worker.prototype.postMessage = function (message, transfer) {
+          if (message.name !== "old.pdf") return original.call(this, message, transfer);
+          this.addEventListener("message", () => { finished = true; });
+          release = () => original.call(this, message, transfer);
+        };
+        app.select(["old.pdf"]);
+        await waitFor(() => release);
+        app.get("clearButton").click();
+        app.select(["new.pdf"]);
+        await waitFor(() => !app.get("mergeButton").disabled);
+        const status = app.get("status").textContent;
+        release();
+        await waitFor(() => finished);
+        assert(app.names() === "new.pdf" && app.get("pageCount").textContent === "1", "stale worker result");
+        assert(app.get("status").textContent === status, "stale worker updated status");
       });
 
       await test("security rejection prevents saving", async (app) => {
@@ -275,7 +351,7 @@
         const pending = app.holdReads();
         app.select(["valid.pdf"]);
         pending[0].resolve();
-        await tick();
+        await waitFor(() => !app.get("mergeButton").disabled);
         app.w.showSaveFilePicker = async () => ({
           createWritable: async () => ({
             write: async () => { throw new Error("synthetic disk failure"); },
@@ -283,10 +359,23 @@
           })
         });
         app.get("mergeButton").click();
-        await tick();
-        assert(app.get("status").textContent === "synthetic disk failure", "save failure was hidden");
+        await waitFor(() => !app.get("mergeButton").disabled);
+        assert(app.get("status").textContent.includes("저장 위치와 권한"), "unexpected save status: " + app.get("status").textContent);
         assert(app.get("status").classList.contains("is-error"), "save failure is not marked");
         assert(!app.get("mergeButton").disabled && !app.get("fileInput").disabled, "save failure left controls locked");
+
+        let saved, closed = false;
+        app.w.showSaveFilePicker = async () => ({
+          createWritable: async () => ({
+            write: async blob => { saved = blob; },
+            close: async () => { closed = true; }
+          })
+        });
+        app.get("mergeButton").click();
+        await waitFor(() => !app.get("mergeButton").disabled);
+        assert(closed && saved.type === "application/pdf", "retry did not save PDF");
+        const info = app.w.PdfMerger.analyzePdfDocument(new app.w.Uint8Array(await saved.arrayBuffer()));
+        assert(info.pageCount === 1, "retry changed page count");
       });
 
       await test("CSP blocks page connections and inline scripts", async (app) => {

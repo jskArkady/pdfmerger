@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const zlib = require("node:zlib");
 const {
   PdfMergeError,
+  LIMITS,
   analyzePdfDocument,
   mergePdfDocuments,
   _internal
@@ -345,5 +346,16 @@ const unsupportedFilterPipeline = buildXrefStreamPdf([
   `<< /Type /ObjStm /N 2 /First ${objStmFirst} /Filter [/FlateDecode /ASCII85Decode] /Length ${compressedStreamData.length} >>\nstream\n${compressedStreamStr}\nendstream`
 ], {11: [3, 0], 12: [3, 1]});
 assertThrowsPdfError(() => analyzePdfDocument(unsupportedFilterPipeline), "filter");
+
+
+for (const [data, code] of [
+  [new Uint8Array(), "INVALID_PDF"],
+  [buildPdf(["<< >>"], "/Encrypt 1 0 R"), "ENCRYPTED"],
+  [buildPdf(["<< /Type /Catalog /AcroForm << >> >>"]), "UNSUPPORTED_FORM"],
+  [new Uint8Array(LIMITS.fileBytes + 1), "LIMIT_EXCEEDED"]
+]) {
+  assert.throws(() => analyzePdfDocument(data, "sample.pdf"), error =>
+    error instanceof PdfMergeError && error.fileName === "sample.pdf" && error.code === code);
+}
 
 console.log("pdf-merger tests passed");

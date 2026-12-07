@@ -143,6 +143,11 @@ button {
   line-height: 1.5;
 }
 
+.file-input:focus-visible ~ .queue-toolbar label[for="fileInput"] {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
 .file-input {
   position: absolute;
   inline-size: 1px;
