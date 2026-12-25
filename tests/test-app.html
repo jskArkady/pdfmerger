@@ -125,9 +125,11 @@
         assert(app.d.querySelector(".file-error").textContent.includes("보호를 해제"), "missing password guidance: " + app.d.querySelector(".file-error").textContent);
         app.d.querySelector(".remove").click();
         assert(!app.get("mergeButton").disabled, "removal did not unlock merge");
-        app.w.showSaveFilePicker = undefined;
+        let pickerCalls = 0;
+        app.w.showSaveFilePicker = async () => { pickerCalls++; throw new Error("unexpected save"); };
         app.get("mergeButton").click();
         await waitFor(() => !app.get("mergeButton").disabled);
+        assert(pickerCalls === 0, "failed merge opened the save picker");
         assert(app.get("status").textContent.includes("reference.pdf") &&
           app.get("status").textContent.includes("지원하지 않는 기능"), "missing localized merge error");
       });
@@ -203,6 +205,7 @@
         assert(Array.from(app.d.querySelectorAll(".remove"), (node) => node.disabled).every(Boolean), "remove buttons remain enabled");
         app.select(["ignored.pdf"]);
         assert(app.names() === "a.pdf,b.pdf", "file was added during save");
+        await waitFor(() => cancel);
         cancel(new app.w.DOMException("Cancelled", "AbortError"));
         await tick();
         assert(!app.get("mergeButton").disabled, "merge stayed locked after cancellation");
@@ -376,6 +379,41 @@
         assert(closed && saved.type === "application/pdf", "retry did not save PDF");
         const info = app.w.PdfMerger.analyzePdfDocument(new app.w.Uint8Array(await saved.arrayBuffer()));
         assert(info.pageCount === 1, "retry changed page count");
+      });
+
+      await test("expired click permission offers a save button", async (app) => {
+        app.select(["valid.pdf"]);
+        await waitFor(() => !app.get("mergeButton").disabled);
+        let outcome = "SecurityError", saved, aborted = 0;
+        app.w.showSaveFilePicker = async () => {
+          if (outcome !== "ok" && outcome !== "disk") throw new app.w.DOMException("test", outcome);
+          return { createWritable: async () => ({
+            write: async blob => { if (outcome === "disk") throw new Error("disk"); saved = blob; },
+            close: async () => {}, abort: async () => { aborted++; }
+          }) };
+        };
+        const button = () => app.d.querySelector("#downloadSlot button");
+        const idle = () => waitFor(() => !app.get("mergeButton").disabled);
+        app.get("mergeButton").click();
+        await idle();
+        assert(button(), "save button is missing");
+        outcome = "AbortError";
+        button().click();
+        await idle();
+        assert(button(), "cancellation discarded the merged result");
+        outcome = "disk";
+        button().click();
+        await idle();
+        assert(aborted === 1 && button(), "failed write was not aborted or discarded the result");
+        outcome = "ok";
+        button().click();
+        await idle();
+        assert(saved?.type === "application/pdf" && !button(), "save button did not save");
+        outcome = "SecurityError";
+        app.get("mergeButton").click();
+        await idle();
+        app.select(["another.pdf"]);
+        assert(!button(), "outdated result can still be saved");
       });
 
       await test("CSP blocks page connections and inline scripts", async (app) => {

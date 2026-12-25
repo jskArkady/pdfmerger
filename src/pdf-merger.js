@@ -115,13 +115,14 @@
   });
 
   function makeBudget() {
-    const deadline = Date.now() + LIMITS.milliseconds;
+    // Wall-clock corrections must not expire or extend the deadline.
+    const deadline = performance.now() + LIMITS.milliseconds;
     let steps = 0;
     let decoded = 0;
     return {
       check(amount = 1) {
         steps += amount;
-        if (steps > LIMITS.steps || Date.now() > deadline) {
+        if (steps > LIMITS.steps || performance.now() > deadline) {
           throw new PdfMergeError("PDF processing limit exceeded.", undefined, "LIMIT_EXCEEDED");
         }
       },
@@ -196,7 +197,7 @@
     const token = text.slice(cursor).match(/^[^\x00\t\n\f\r ()<>\[\]{}/%]+/);
     if (!token) throw new PdfMergeError("Invalid PDF value.");
     cursor += token[0].length;
-    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(token[0])) {
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(token[0])) {
       const value = Number(token[0]);
       if (!Number.isFinite(value)) throw new PdfMergeError("Invalid PDF number.");
       if (/^\d+$/.test(token[0])) {
@@ -424,16 +425,135 @@
 
   const FORBIDDEN_KEYS = new Set(["AA", "OpenAction", "JS", "JavaScript", "AcroForm", "XFA", "OCProperties", "OC", "EmbeddedFiles", "EF", "AF", "RichMediaContent", "RichMediaSettings", "OPI"]);
   const ACTION_TYPES = new Set(["GoTo", "GoToR", "GoToE", "Launch", "Thread", "URI", "Sound", "Movie", "Hide", "Named", "SubmitForm", "ResetForm", "ImportData", "JavaScript", "SetOCGState", "Rendition", "Trans", "GoTo3DView"]);
-  function checkSafety(value, budget, resolveValue) {
+  const LINK_SCHEMES = new Set(["http", "https", "mailto", "tel", "ftp"]);
+  function isNull(value) { return !value || (value.type === "raw" && value.value === "null"); }
+
+  // Returns the raw string bytes, or null when the value is not a PDF string.
+  function stringBytes(value) {
+    if (!value || value.type !== "raw") return null;
+    if (value.value[0] === "<") {
+      const hex = value.value.slice(1, -1).replace(/[\x00\t\n\f\r ]/g, "");
+      return (hex.length % 2 ? hex + "0" : hex).replace(/../g, pair => String.fromCharCode(parseInt(pair, 16)));
+    }
+    if (value.value[0] !== "(") return null;
+    const escapes = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" };
+    return value.value.slice(1, -1).replace(/\\([0-7]{1,3}|\r\n|[\s\S])|\r\n?/g, (_, escaped) => {
+      if (escaped === undefined) return "\n";
+      if (/^[0-7]/.test(escaped)) return String.fromCharCode(parseInt(escaped, 8) & 255);
+      if (/^[\r\n]/.test(escaped)) return "";
+      return escapes[escaped] || escaped;
+    });
+  }
+
+  function isRelativeUri(uri) { return !/^[a-z][a-z\d+.-]*:/i.test(uri); }
+  function isSafeUri(value) {
+    const uri = stringBytes(value);
+    if (uri === null || /[\x00-\x1f\x7f]/.test(uri)) return false;
+    // Relative addresses must not name an absolute local or network path.
+    if (isRelativeUri(uri)) return !/^\s*[\\/]/.test(uri) && !/^\s+[^\s]*:/.test(uri);
+    return LINK_SCHEMES.has(uri.slice(0, uri.indexOf(":")).toLowerCase());
+  }
+
+  // Only plain web links and jumps inside the document are allowed.
+  function simpleActionType(action, resolveValue) {
+    if (!action || action.type !== "dict" || entry(action, "Next")) return "";
+    const type = resolveValue(entry(action, "Type"));
+    if (!isNull(type) && nameOf(type) !== "Action") return "";
+    const kind = nameOf(resolveValue(entry(action, "S")));
+    if (kind === "GoTo") return kind;
+    return kind === "URI" && isSafeUri(resolveValue(entry(action, "URI"))) ? kind : "";
+  }
+  // An initial view only selects a page and zoom, and the source Catalog is never copied.
+  function isInitialView(value, resolveValue) {
+    return Boolean(value) && (value.type === "array" || simpleActionType(value, resolveValue) === "GoTo");
+  }
+
+  // The Catalog's named destinations are not copied, so links must name their page directly.
+  function makeLinksExplicit(links, catalog, pages, resolveValue, budget) {
+    const pageKeys = new Set(pages);
+    let names;
+    function collectNames() {
+      names = new Map();
+      const add = (name, value) => { if (!names.has(name)) names.set(name, value); };
+      const visited = new Set();
+      function walk(reference, depth) {
+        budget.check();
+        const node = resolveValue(reference);
+        if (isNull(node)) return;
+        if (depth > LIMITS.depth || node.type !== "dict" || visited.has(node)) throw new PdfMergeError("Invalid destination name tree.");
+        visited.add(node);
+        const pairs = resolveValue(entry(node, "Names"));
+        if (!isNull(pairs)) {
+          if (pairs.type !== "array" || pairs.value.length % 2) throw new PdfMergeError("Invalid destination name tree.");
+          for (let i = 0; i < pairs.value.length; i += 2) {
+            budget.check();
+            const name = stringBytes(resolveValue(pairs.value[i]));
+            if (name === null) throw new PdfMergeError("Invalid destination name.");
+            add(name, pairs.value[i + 1]);
+          }
+        }
+        const kids = resolveValue(entry(node, "Kids"));
+        if (!isNull(kids)) {
+          if (kids.type !== "array") throw new PdfMergeError("Invalid destination name tree.");
+          for (const kid of kids.value) walk(kid, depth + 1);
+        }
+      }
+      walk(entry(resolveValue(entry(catalog, "Names")), "Dests"), 0);
+      const legacy = resolveValue(entry(catalog, "Dests"));
+      if (legacy && legacy.type === "dict") for (const [name, value] of legacy.value) add(name, value);
+    }
+    function explicitDestination(reference) {
+      let target = resolveValue(reference);
+      const name = target && target.type === "name" ? target.value : stringBytes(target);
+      if (name !== null) {
+        if (!names) collectNames();
+        target = resolveValue(names.get(name));
+      }
+      if (target && target.type === "dict") target = resolveValue(entry(target, "D"));
+      if (!target || target.type !== "array" || !target.value.length) return null;
+      let page = target.value[0];
+      if (page.type === "number" && pages[page.value]) page = { type: "ref", value: pages[page.value] };
+      if (page.type !== "ref" || !pageKeys.has(page.value)) return null;
+      const view = target.value.slice(1).map(item => {
+        const value = resolveValue(item);
+        return value.type === "name" || value.type === "number" ? value : { type: "raw", value: "null" };
+      });
+      return { type: "array", value: [page, ...view] };
+    }
+    for (const link of links) {
+      budget.check();
+      const action = resolveValue(entry(link, "A"));
+      if (simpleActionType(action, resolveValue) === "URI") {
+        const base = entry(resolveValue(entry(catalog, "URI")), "Base");
+        if (base && isRelativeUri(stringBytes(resolveValue(entry(action, "URI"))))) {
+          throw new PdfMergeError("Relative links with a document base address are unsupported.", undefined, "UNSUPPORTED_FEATURE");
+        }
+        continue;
+      }
+      const source = isNull(action) ? entry(link, "Dest") : entry(action, "D");
+      link.value.delete("A");
+      link.value.delete("Dest");
+      // A link whose target does not exist in the source stays inactive.
+      const destination = source && explicitDestination(source);
+      if (destination) link.value.set("Dest", destination);
+    }
+  }
+
+  function checkSafety(value, budget, resolveValue, links) {
     budget.check();
-    if (value.type === "array") value.value.forEach(item => checkSafety(item, budget, resolveValue));
+    if (value.type === "array") value.value.forEach(item => checkSafety(item, budget, resolveValue, links));
     if (value.type !== "dict") return;
     const type = nameOf(resolveValue(entry(value, "Type")));
     const subtype = nameOf(resolveValue(entry(value, "Subtype")));
-    if (["Action", "Filespec", "EmbeddedFile", "Sig", "OCG", "OCMD"].includes(type) || ["Widget", "Link", "FileAttachment", "Screen", "Movie", "Sound", "RichMedia", "3D", "PS"].includes(subtype) || ACTION_TYPES.has(nameOf(resolveValue(entry(value, "S")))) || nameOf(resolveValue(entry(value, "FT"))) === "Sig") {
+    const actionType = simpleActionType(value, resolveValue);
+    if ((type === "Action" && !actionType) || ["Filespec", "EmbeddedFile", "Sig", "OCG", "OCMD"].includes(type) || ["Widget", "FileAttachment", "Screen", "Movie", "Sound", "RichMedia", "3D", "PS"].includes(subtype) || (!actionType && ACTION_TYPES.has(nameOf(resolveValue(entry(value, "S"))))) || nameOf(resolveValue(entry(value, "FT"))) === "Sig") {
       throw new PdfMergeError("Unsupported interactive, external, attachment, signature, or layer feature.", undefined, "UNSUPPORTED_FEATURE");
     }
-    if ((["Page", "Pages", "Catalog", "Annot", "Outline"].includes(type) || subtype) && entry(value, "A")) throw new PdfMergeError("PDF actions are unsupported.", undefined, "UNSUPPORTED_FEATURE");
+    if ((["Page", "Pages", "Catalog", "Annot", "Outline"].includes(type) || subtype) && entry(value, "A")) {
+      const action = resolveValue(entry(value, "A"));
+      if (subtype !== "Link" || (!isNull(action) && !simpleActionType(action, resolveValue))) throw new PdfMergeError("PDF actions are unsupported.", undefined, "UNSUPPORTED_FEATURE");
+    }
+    if (subtype === "Link") links.push(value);
     if ((type === "XObject" || subtype === "Form") && entry(value, "Ref")) throw new PdfMergeError("External reference XObjects are unsupported.", undefined, "UNSUPPORTED_FEATURE");
     if (entry(value, "ByteRange") && entry(value, "Contents")) throw new PdfMergeError("PDF signatures are unsupported.", undefined, "UNSUPPORTED_FEATURE");
     if (type === "Catalog") {
@@ -443,8 +563,9 @@
     }
     value.omitMetadata = Boolean(type) || ["Form", "Image"].includes(subtype);
     for (const [key, item] of value.value) {
-      if (FORBIDDEN_KEYS.has(key)) throw new PdfMergeError("Unsupported PDF security feature: /" + key + ".", undefined, key === "AcroForm" || key === "XFA" ? "UNSUPPORTED_FORM" : "UNSUPPORTED_FEATURE");
-      checkSafety(item, budget, resolveValue);
+      const allowed = key === "OpenAction" && type === "Catalog" && isInitialView(resolveValue(item), resolveValue);
+      if (FORBIDDEN_KEYS.has(key) && !allowed) throw new PdfMergeError("Unsupported PDF security feature: /" + key + ".", undefined, key === "AcroForm" || key === "XFA" ? "UNSUPPORTED_FORM" : "UNSUPPORTED_FEATURE");
+      checkSafety(item, budget, resolveValue, links);
     }
   }
 
@@ -524,8 +645,9 @@
       }
       return value;
     }
-    for (const object of objectMap.values()) checkSafety(object.value, budget, resolveValue);
-    return { text, root: index.root, objects: Array.from(objectMap.values()), objectMap, budget };
+    const links = [];
+    for (const object of objectMap.values()) checkSafety(object.value, budget, resolveValue, links);
+    return { text, root: index.root, objects: Array.from(objectMap.values()), objectMap, budget, links, resolveValue };
   }
 
   function serializeValue(value, idMap, dropMetadata = false, budget) {
@@ -586,6 +708,7 @@
       const pages = entry(catalog.value, "Pages");
       if (!pages || pages.type !== "ref") throw new PdfMergeError("The PDF catalog has no page tree reference.");
       const visited = new Set();
+      const pageKeys = [];
       function count(key, parent, depth) {
         budget.check();
         if (depth > LIMITS.depth) throw new PdfMergeError("Circular, duplicate or excessive page tree reference.", undefined, "LIMIT_EXCEEDED");
@@ -597,7 +720,10 @@
         const parentValue = entry(object.value, "Parent");
         if (parent && (!parentValue || parentValue.type !== "ref" || parentValue.value !== parent)) throw new PdfMergeError("Invalid page parent reference.");
         if (!parent && parentValue) throw new PdfMergeError("Root page tree has a parent.");
-        if (type === "Page") return 1;
+        if (type === "Page") {
+          pageKeys.push(key);
+          return 1;
+        }
         const kids = entry(object.value, "Kids");
         if (type !== "Pages" || !kids || kids.type !== "array") throw new PdfMergeError("Invalid PDF page tree.");
         let total = 0;
@@ -610,6 +736,7 @@
       }
       const pageCount = count(pages.value, "", 0);
       if (!pageCount) throw new PdfMergeError("PDF contains no pages.");
+      makeLinksExplicit(structure.links, catalog.value, pageKeys, structure.resolveValue, budget);
       return { ...structure, name: fileName || "document.pdf", pagesKey: pages.value, pageCount };
     } catch (error) {
       if (error instanceof PdfMergeError && fileName && !error.fileName) throw new PdfMergeError(error.message, fileName, error.code);

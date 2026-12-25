@@ -83,14 +83,15 @@ for (const field of ["/AA << >>", "/#41A << >>", "/OpenAction 5 0 R", "/AcroForm
   rejects(() => analyzePdfDocument(buildPdf([ordinary[0].replace(" >>", " " + field + " >>"), ...ordinary.slice(1), "null"])), /Unsupported/);
 }
 for (const dictionary of [
-  "<< /S /URI /URI (https://example.invalid/) >>",
-  "<< /S 6 0 R /URI (https://example.invalid/) >>",
+  "<< /S /Launch >>",
+  "<< /S 6 0 R >>",
+  "<< /S /URI /URI (javascript:alert\\(1\\)) >>",
   "<< /Type /Action /S /Unknown >>",
   "<< /Type /Sig /Contents <00> >>",
   "<< /Subtype 6 0 R >>",
   "<< /Subtype /Form /Ref << /F (external.pdf) /Page 0 >> >>"
 ]) {
-  const semanticName = dictionary.includes("/Subtype 6") ? "/Link" : "/URI";
+  const semanticName = dictionary.includes("/Subtype 6") ? "/Widget" : "/Launch";
   rejects(() => analyzePdfDocument(buildPdf([...ordinary, dictionary, semanticName])), /Unsupported|unsupported/);
 }
 rejects(() => analyzePdfDocument(buildPdf(ordinary.map((body, i) => i === 3 ? body.replace("/Length", "/F (external.bin) /Length") : body))), /External/);
@@ -98,6 +99,73 @@ assert.equal(analyzePdfDocument(makeSinglePagePdf("/AA /JavaScript /URI are only
 rejects(() => analyzePdfDocument(buildPdf(ordinary, "/Encr#79pt 5 0 R")), /Encrypted/);
 rejects(() => analyzePdfDocument(buildPdf(ordinary.map((body, i) => i === 2 ? body.replace(" >>", " /Contents 4 0 R >>") : body))), /duplicate/);
 rejects(() => analyzePdfDocument(buildPdf(ordinary.map((body, i) => i === 1 ? body.replace("/Count 1", "/Count 2") : body))), /Count/);
+
+// A Catalog initial view is ignored, whether direct or indirect; real actions are not.
+const withOpenAction = (value, ...extra) => buildPdf([ordinary[0].replace(" >>", " /OpenAction " + value + " >>"), ...ordinary.slice(1), ...extra]);
+const goTo = "<< /Type /Action /S /GoTo /D [3 0 R /Fit] >>";
+for (const pdf of [withOpenAction("[3 0 R /XYZ null null 0]"), withOpenAction(goTo), withOpenAction("5 0 R", goTo), withOpenAction("5 0 R", "[3 0 R /Fit]")]) {
+  assert.equal(analyzePdfDocument(pdf).pageCount, 1);
+  assert.doesNotMatch(text(merge(pdf)), /OpenAction|GoTo/);
+}
+const script = "<< /S /JavaScript /JS (test) >>";
+for (const action of [script, "<< /S /URI /URI (https://example.invalid/) >>", "<< /S /Launch >>", "<< /S /GoToR /D [0 /Fit] >>",
+  "<< /S /GoTo /D [3 0 R /Fit] /Next " + script + " >>", "<< /S /GoTo /D [" + script + "] >>", "[" + script + "]"]) {
+  rejects(() => analyzePdfDocument(withOpenAction(action)), /Unsupported/);
+  rejects(() => analyzePdfDocument(withOpenAction("5 0 R", action)), /Unsupported/);
+}
+
+// Web links and jumps to pages survive; named destinations become explicit.
+const linkPdf = (link, catalog = "", ...extra) => buildPdf([
+  ordinary[0].replace(" >>", " " + catalog + " >>"),
+  "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 200 200] >>",
+  ordinary[2].replace(" >>", " /Annots [6 0 R] >>"), ordinary[3],
+  "<< /Type /Page /Parent 2 0 R >>",
+  "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] " + link + " >>", ...extra
+]);
+// The second page is the last page object in the output.
+function linkTarget(pdf) {
+  const output = text(mergePdfDocuments([{ data: makeSinglePagePdf("before") }, { data: pdf }]).bytes);
+  const link = output.match(/<< \/Type \/Annot[^\n]*/)[0];
+  const target = link.match(/\/Dest \[(\d+) 0 R ([^\]]*)\]/);
+  if (!target) return { link };
+  const body = output.split("\n" + target[1] + " 0 obj\n")[1].split("\nendobj")[0];
+  assert.match(body, /\/Type \/Page\b/);
+  return { link, view: target[2], second: !body.includes("/Contents") };
+}
+for (const uri of ["(https://example.invalid/a\\(b\\))", "<687474703A2F2F612F>", "(mailto:a@example.invalid)", "(www.example.invalid)"]) {
+  assert.ok(linkTarget(linkPdf("/A << /S /URI /URI " + uri + " >>")).link.includes(uri));
+  assert.ok(linkTarget(linkPdf("/A 7 0 R", "", "<< /Type /Action /S /URI /URI " + uri + " >>")).link.includes("/A "));
+}
+const tree = "/Names << /Dests << /Kids [7 0 R] >> >>";
+const leaf = "<< /Limits [(a) (z)] /Names [(a) [3 0 R /Fit] (sec.2) << /D [5 0 R /XYZ 1 2 null] >>] >>";
+for (const pdf of [
+  linkPdf("/Dest [5 0 R /XYZ 1 2 null]"),
+  linkPdf("/A << /S /GoTo /D [5 0 R /XYZ 1 2 null] /SD [1 0 R] >>"),
+  linkPdf("/Dest [1 /XYZ 1 2 null]"),
+  linkPdf("/Dest (sec.2)", tree, leaf),
+  linkPdf("/A << /S /GoTo /D <7365632E32> >>", tree, leaf),
+  linkPdf("/A << /S /GoTo /D (sec\\0562) >>", tree, leaf),
+  linkPdf("/Dest /sec.2", "/Dests << /sec.2 [5 0 R /XYZ 1 2 null] >>")
+]) {
+  const target = linkTarget(pdf);
+  assert.equal(target.view, "/XYZ 1 2 null");
+  assert.ok(target.second);
+  assert.doesNotMatch(target.link, /\/A /);
+}
+assert.doesNotMatch(linkTarget(linkPdf("/Dest (missing)", tree, leaf)).link, /\/Dest/);
+for (const action of [
+  "<< /S /URI /URI (javascript:alert\\(1\\)) >>", "<< /S /URI /URI (java\\163cript:x) >>", "<< /S /URI /URI (file:///etc/hosts) >>",
+  "<< /S /URI /URI ( javascript:x) >>", "<< /S /URI /URI (\\\\\\\\server\\\\share) >>", "<< /S /URI >>",
+  "<< /S /GoToR /F (a.pdf) /D [0 /Fit] >>", "<< /S /Launch /F (a.exe) >>", script, "<< /D [5 0 R /Fit] >>",
+  "<< /S /URI /URI (https://a/) /Next " + script + " >>"
+]) {
+  rejects(() => analyzePdfDocument(linkPdf("/A " + action)), /Unsupported|unsupported/);
+  rejects(() => analyzePdfDocument(linkPdf("/A 7 0 R", "", action)), /Unsupported|unsupported/);
+}
+rejects(() => analyzePdfDocument(linkPdf("/AA << /E << /S /URI /URI (https://a/) >> >>")), /Unsupported/);
+rejects(() => analyzePdfDocument(linkPdf("/A << /S /URI /URI (a.html) >>", "/URI << /Base (https://a/) >>")), /base address/);
+rejects(() => analyzePdfDocument(linkPdf("/Dest (x)", "/Names << /Dests 7 0 R >>", "<< /Kids [7 0 R] >>")), /name tree/);
+rejects(() => analyzePdfDocument(buildPdf([...ordinary, "<< /Subtype /Text /A << /S /URI /URI (https://a/) >> >>"])), /unsupported/);
 
 // Optional XObject Type and signature Type cannot bypass document policies.
 for (const object of [
@@ -186,6 +254,23 @@ const child = spawnSync(process.execPath, ["--max-old-space-size=128", "-e", `co
 assert.equal(child.error, undefined);
 assert.equal(child.status, 0);
 assert.equal(child.stdout.trim(), "rejected");
+// A long malformed number must be rejected in linear time.
+const longNumber = spawnSync(process.execPath, ["-e", `const m=require(${JSON.stringify(modulePath)});const f=require(${JSON.stringify(require.resolve("./pdf-fixtures.js"))});try{m.analyzePdfDocument(f.buildPdf(["1".repeat(1000000)+"x"]));process.exitCode=1}catch(e){if(e.code!=='INVALID_PDF')throw e;console.log('rejected')}`], {timeout:5000, encoding:"utf8"});
+assert.equal(longNumber.error, undefined);
+assert.equal(longNumber.stdout.trim(), "rejected");
+
+// The deadline follows elapsed time, not system clock corrections.
+const realDateNow = Date.now, realPerformanceNow = performance.now;
+try {
+  let tick = 0;
+  Date.now = () => (tick += 60000);
+  assert.equal(analyzePdfDocument(makeSinglePagePdf("clock")).pageCount, 1);
+  performance.now = () => (tick += 60000);
+  rejects(() => analyzePdfDocument(makeSinglePagePdf("deadline")), /processing limit/);
+} finally {
+  Date.now = realDateNow;
+  performance.now = realPerformanceNow;
+}
 rejects(() => analyzePdfDocument(new Uint8Array(LIMITS.fileBytes + 1)), /size limit/);
 rejects(() => mergePdfDocuments(new Array(LIMITS.files + 1).fill({data:makeSinglePagePdf("small")})), /Select between/);
 rejects(() => analyzePdfDocument(buildPdf([...ordinary, "[".repeat(LIMITS.depth + 1) + "0" + "]".repeat(LIMITS.depth + 1)])), /nesting limit/);

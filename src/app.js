@@ -352,39 +352,83 @@
     render();
   }
 
+  async function saveWithPicker(blob, summary) {
+    let handle;
+    setStatus("저장 위치를 선택하세요.");
+    try {
+      handle = await window.showSaveFilePicker({
+        suggestedName: "merged.pdf",
+        types: [{ description: "PDF Document", accept: { "application/pdf": [".pdf"] } }]
+      });
+    } catch (error) {
+      if (error?.name === "AbortError") {
+        setStatus("저장이 취소되었습니다.");
+      } else if (error?.name === "SecurityError") {
+        // A long merge outlives the click permission required by the picker.
+        offerSave(blob, summary);
+      } else {
+        setStatus("저장할 수 없습니다. 저장 위치와 권한을 확인한 뒤 다시 시도하세요.", "error");
+      }
+      return;
+    }
+
+    let writable;
+    try {
+      writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      revokeDownload();
+      setStatus(`${summary} 병합 및 저장이 완료되었습니다.`);
+    } catch (error) {
+      try {
+        await writable?.abort?.();
+      } catch {
+        // The original save error is reported below.
+      }
+      setStatus("저장할 수 없습니다. 선택한 파일이 비어 있을 수 있습니다. 저장 위치와 권한을 확인한 뒤 다시 시도하세요.", "error");
+    }
+  }
+
+  function offerSave(blob, summary) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "download-link";
+    button.textContent = "병합 결과 저장";
+    button.addEventListener("click", async () => {
+      if (isMerging) return;
+      isMerging = true;
+      render();
+      try {
+        await saveWithPicker(blob, summary);
+      } finally {
+        isMerging = false;
+        render();
+      }
+    });
+    downloadSlot.replaceChildren(button);
+    setStatus("병합이 완료되었습니다. ‘병합 결과 저장’ 버튼을 눌러 저장하세요.");
+    button.focus();
+  }
+
   async function mergeFiles() {
     if (!canMerge()) {
       return;
     }
 
-    let saving = false;
     try {
       isMerging = true;
       render();
       revokeDownload();
-      let handle;
-      if (window.showSaveFilePicker) {
-        saving = true;
-        setStatus("저장 위치를 선택하세요.");
-        handle = await window.showSaveFilePicker({
-          suggestedName: "merged.pdf",
-          types: [{ description: "PDF Document", accept: { "application/pdf": [".pdf"] } }]
-        });
-      }
-
-      saving = false;
       setStatus("PDF를 병합하는 중입니다.");
       const result = useWorker
         ? await runWorker({ operation: "merge", files: files.map(item => ({ name: item.file.name, snapshot: item.snapshot })) })
         : PdfMerger.mergePdfDocuments(files.map(item => ({ name: item.file.name, data: new Uint8Array(item.snapshot) })));
       const blob = result.blob || new Blob([result.bytes], { type: "application/pdf" });
+      const summary = `${files.length}개 파일, ${result.pageCount}페이지`;
 
-      saving = true;
-      if (handle) {
-        const writable = await handle.createWritable();
-        await writable.write(blob);
-        await writable.close();
-        setStatus(`${files.length}개 파일, ${result.pageCount}페이지 병합 및 저장이 완료되었습니다.`);
+      // The picker empties an existing file immediately, so open it only after merging succeeds.
+      if (window.showSaveFilePicker) {
+        await saveWithPicker(blob, summary);
       } else {
         downloadUrl = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -393,17 +437,11 @@
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        setStatus(`${files.length}개 파일, ${result.pageCount}페이지 병합이 완료되었습니다. 다운로드가 시작되었습니다.`);
+        setStatus(`${summary} 병합이 완료되었습니다. 다운로드가 시작되었습니다.`);
       }
     } catch (error) {
-      if (saving && error?.name === "AbortError") {
-        setStatus("저장이 취소되었습니다.");
-      } else if (saving) {
-        setStatus("저장할 수 없습니다. 저장 위치와 권한을 확인한 뒤 다시 시도하세요.", "error");
-      } else {
-        const name = error?.fileName ? error.fileName + " — " : "";
-        setStatus(name + pdfErrorMessage(error), "error");
-      }
+      const name = error?.fileName ? error.fileName + " — " : "";
+      setStatus(name + pdfErrorMessage(error), "error");
     } finally {
       isMerging = false;
       render();
